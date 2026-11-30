@@ -3,7 +3,7 @@
 ; Then compile this script:  "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" Slugware.iss
 
 #define MyAppName "Slugware"
-#define MyAppVersion "2.0"
+#define MyAppVersion "2.1"
 #define MyAppPublisher "Gags30"
 #define MyAppExeName "Slugware.exe"
 

@@ -3,7 +3,7 @@
 
 
 APP_NAME = "Slugware"
-VERSION = "2.0"
+VERSION = "2.1"
 
 import sys
 import ctypes
@@ -12,14 +12,23 @@ import math
 import shutil
 import time
 import traceback
+import wave
+from array import array
 from pathlib import Path
 from datetime import datetime, timedelta
 from string import Template
 import os
+try:
+    import winsound   # the alarm chime; Windows only (elsewhere it beeps)
+except ImportError:
+    winsound = None
 from PyQt5.QtCore import (
-    Qt, QObject, QPoint, QPointF, QRectF, QSize, QTimer, QEvent, QLockFile, QByteArray, QTemporaryDir
+    Qt, QObject, QPoint, QPointF, QRectF, QSize, QTimer, QEvent, QLockFile, QByteArray, QTemporaryDir,
+    pyqtSignal
 )
-from PyQt5.QtGui import QFont, QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QFontDatabase, QFontMetrics
+from PyQt5.QtGui import (
+    QFont, QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QFontDatabase, QFontMetrics, QValidator
+)
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QLabel, QPushButton,
@@ -229,60 +238,58 @@ POPOUT_KEYS = {"running": ("ontop", "popout_geometry"), "upcoming": ("upcoming_o
 MAX_UPCOMING_HOURS = 8  # the most Settings lets the Upcoming card show
 
 
+MAX_SNOOZE_MINUTES = 60
+MAX_TIME_SHIFT = 12      # saved alarms can be shifted this many hours either way
+
+
 def load_settings():
     """
-    Returns a tuple:
-      (yellow_min, red_min, alert_popup, alert_sound,
-       always_on_top, popup_x, popup_y, site_icons_list, upcoming_hours)
-    always_on_top is {"running": bool, "upcoming": bool}, one per pop-out.
+    Returns a dict:
+      yellow, red (minutes), sound (ring until dismissed), ontop
+      ({"running": bool, "upcoming": bool}, one per pop-out), popup_x, popup_y,
+      sites, upcoming_hours, clock_24h, snooze (minutes), time_shift (hours)
     Each value falls back to its default on its own if it's missing or bad.
     popup_x/popup_y are where the Running pop-out opens until it has a saved
     geometry (older versions set them in Settings).
     """
-    # your app defaults:
-    defaults = (30, 5, True, True, False, 100, 100, DEFAULT_ICONS.copy(), 3)
     data = _settings_for_loading()
-    return (
-        _as_int(data.get("yellow"),   defaults[0], 1, 1440),
-        _as_int(data.get("red"),      defaults[1], 1, 1440),
-        _as_bool(data.get("popup"),   defaults[2]),
-        _as_bool(data.get("sound"),   defaults[3]),
-        {kind: _as_bool(data.get(ontop_key), defaults[4]) for kind, (ontop_key, _) in POPOUT_KEYS.items()},
-        _as_int(data.get("popup_x"),  defaults[5], -10000, 10000),
-        _as_int(data.get("popup_y"),  defaults[6], -10000, 10000),
-        # for sites, default to your DEFAULT_ICONS if none saved
-        _as_str_list(data.get("sites"), defaults[7]),
-        _as_int(data.get("upcoming_hours"), defaults[8], 1, MAX_UPCOMING_HOURS),
-    )
+    return {
+        "yellow": _as_int(data.get("yellow"), 30, 1, 1440),
+        "red": _as_int(data.get("red"), 5, 1, 1440),
+        "sound": _as_bool(data.get("sound"), True),
+        "ontop": {kind: _as_bool(data.get(ontop_key), False) for kind, (ontop_key, _) in POPOUT_KEYS.items()},
+        "popup_x": _as_int(data.get("popup_x"), 100, -10000, 10000),
+        "popup_y": _as_int(data.get("popup_y"), 100, -10000, 10000),
+        "sites": _as_str_list(data.get("sites"), DEFAULT_ICONS.copy()),
+        "upcoming_hours": _as_int(data.get("upcoming_hours"), 3, 1, MAX_UPCOMING_HOURS),
+        "clock_24h": _as_bool(data.get("clock_24h"), False),
+        "snooze": _as_int(data.get("snooze"), 1, 1, MAX_SNOOZE_MINUTES),
+        "time_shift": _as_int(data.get("time_shift"), 0, -MAX_TIME_SHIFT, MAX_TIME_SHIFT),
+    }
 
 
-def save_settings(
-    yellow_min: int,
-    red_min: int,
-    alert_popup: bool,
-    alert_sound: bool,
-    always_on_top: dict,
-    site_icons: list,
-    upcoming_hours: int
-):
+def save_settings(values):
     """
-    Persist all settings into SETTINGS_FILE, merging with any other keys.
+    Persist the Settings dialog's values (a dict like load_settings() gives,
+    without popup_x/popup_y) into SETTINGS_FILE, merging with any other keys.
     """
     try:
         existing = _read_settings()
-
         # Overwrite just our keys (preserving e.g. 'filters')
-        existing.update({
-            "yellow":  yellow_min,
-            "red":     red_min,
-            "popup":   alert_popup,
-            "sound":   alert_sound,
-            "sites":   site_icons,
-            "upcoming_hours": upcoming_hours
-        })
-        for kind, ontop in always_on_top.items():
+        for key in ("yellow", "red", "sound", "sites", "upcoming_hours", "clock_24h", "snooze", "time_shift"):
+            existing[key] = values[key]
+        for kind, ontop in values["ontop"].items():
             existing[POPOUT_KEYS[kind][0]] = ontop
+        _write_json(SETTINGS_FILE, existing)
+    except Exception as e:
+        QMessageBox.critical(None, "Error", f"Failed to save settings:\n{e}")
 
+
+def save_setting(key, value):
+    """Merge one key into settings.json (the Saved card's shift menu)."""
+    try:
+        existing = _read_settings()
+        existing[key] = value
         _write_json(SETTINGS_FILE, existing)
     except Exception as e:
         QMessageBox.critical(None, "Error", f"Failed to save settings:\n{e}")
@@ -371,11 +378,20 @@ def save_filters(filter_list):
         QMessageBox.critical(None, "Error", f"Failed to save filters:\n{e}")
 
 
+def load_site_names():
+    """The names given to sites in Manage Site Icons, {site: name}."""
+    data = _settings_for_loading().get("site_names")
+    if not isinstance(data, dict):
+        return {}
+    return {k: v.strip() for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+
+
 def save_site_icons(site_icons):
-    """Merge just the "sites" key into settings.json."""
+    """Merge just the "sites" and "site_names" keys into settings.json."""
     try:
         existing = _read_settings()
         existing["sites"] = site_icons
+        existing["site_names"] = SITE_CUSTOM_NAMES
         _write_json(SETTINGS_FILE, existing)
     except Exception as e:
         QMessageBox.critical(None, "Error", f"Failed to save site icons:\n{e}")
@@ -467,10 +483,17 @@ QPushButton[dropdown="true"] { padding-right: 32px; }
 QPushButton::menu-indicator { image: none; width: 0; }
 QPushButton[filtering="true"] { background: $TEXT; color: $BG; }
 QPushButton[filtering="true"]:hover { background: #ffffff; }
+QPushButton#ShiftPill {
+    background: #322a1a; color: #eccc84; border-radius: 11px; padding: 0 10px;
+    min-height: 22px; max-height: 22px;
+}
+QPushButton#ShiftPill:hover { background: #3e3420; }
+QPushButton#ShiftPill:pressed { background: #4a3f26; }
 
 QMenu { background: $PANEL; color: $TEXT; border: 1px solid $EDGE; padding: 6px; }
 QMenu#FilterMenu { border-radius: 12px; }
 QMenu::item { padding: 6px 16px 6px 32px; border-radius: 6px; background: transparent; }
+QMenu#SiteMenu::item { padding-left: 52px; }
 QMenu::item:selected { background: $SELECT; }
 QMenu::item:disabled { color: $DISABLED; }
 QMenu::separator { height: 1px; background: $LINE; margin: 5px 6px; }
@@ -661,6 +684,7 @@ _ICON_PATHS = {
     "filter":   '<path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/>',
     "up":       '<path d="m18 15-6-6-6 6"/>',
     "down":     '<path d="m6 9 6 6 6-6"/>',
+    "clock":    '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     "pin":      '<path d="M12 17v5"/><path d="M9 10.8a2 2 0 0 1-1.1 1.8l-1.8.9A2 2 0 0 0 5 15.2V16a1 1 0 0 0 '
                 '1 1h12a1 1 0 0 0 1-1v-.8a2 2 0 0 0-1.1-1.8l-1.8-.9A2 2 0 0 1 15 10.8V7a1 1 0 0 1 1-1 2 2 0 0 '
                 '0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
@@ -758,20 +782,56 @@ def format_minutes(minutes):
     return f"{h} h {m} min" if m else f"{h} h"
 
 
-def saved_time_text(entry):
-    """A saved timer's alarm time, or the length of an older countdown entry."""
+CLOCK_24H = False  # Settings' "24-hour" clock; MainWindow keeps it up to date
+
+
+def clock_text(hour, minute, short=False):
+    """A time of day: "7:05 PM" (or "19:05" on the 24-hour clock). short drops
+    the ":00" from 12-hour whole hours, for the timeline's axis."""
+    if CLOCK_24H:
+        return f"{hour:02d}:{minute:02d}"
+    h12 = hour % 12 or 12
+    suffix = "AM" if hour < 12 else "PM"
+    return f"{h12} {suffix}" if short and not minute else f"{h12}:{minute:02d} {suffix}"
+
+
+def stamp_text(timestamp):
+    """The time of day of a time.time() timestamp, like clock_text()."""
+    t = datetime.fromtimestamp(timestamp)
+    return clock_text(t.hour, t.minute)
+
+
+def widest_clock_text(font):
+    """How wide the widest time clock_text() makes is in this font, for fixed columns."""
+    fm = QFontMetrics(font)
+    return max(fm.horizontalAdvance(clock_text(h, m)) for h in (0, 10, 11, 12, 22, 23) for m in (0, 48, 58))
+
+
+def shifted_alarm(entry, shift):
+    """A saved alarm's (hour, minute) once Settings' hour shift is applied."""
+    return (entry.get("alarm_hour", 0) + shift) % 24, entry.get("alarm_minute", 0)
+
+
+def saved_time_text(entry, shift=0):
+    """A saved timer's alarm time (shifted), or the length of an older countdown entry."""
     if entry["type"] == "alarm":
-        return f"{entry.get('alarm_hour', 0):02d}:{entry.get('alarm_minute', 0):02d}"
+        return clock_text(*shifted_alarm(entry, shift))
     h, m = entry.get("hours", 0), entry.get("minutes", 0)
     return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+def shift_text(hours):
+    """+1 h, −2 h, 0 h"""
+    return f"+{hours} h" if hours > 0 else f"−{-hours} h" if hours < 0 else "0 h"
 
 
 # Table columns as (width, stretch): stretch 0 is a fixed width, otherwise
 # width is the minimum and the leftover space is shared by stretch.
 COL_GAP = 14
 ROW_MARGINS = (20, 0, 16, 0)
-RUNNING_COLUMNS = [(160, 2), (56, 0), (120, 0), (60, 1), (110, 0), (32, 0)]
-SAVED_COLUMNS = [(160, 4), (130, 3), (64, 0), (100, 0), (112, 0)]
+# The Ends and Alarm columns fit a 12-hour "10:58 PM".
+RUNNING_COLUMNS = [(160, 2), (70, 0), (120, 0), (60, 1), (110, 0), (32, 0)]
+SAVED_COLUMNS = [(160, 4), (130, 3), (78, 0), (100, 0), (112, 0)]
 VISIBLE_ROWS = 5  # each table shows this many rows, and scrolls for more
 
 
@@ -830,6 +890,7 @@ class SiteMark(QWidget):
         return SITE_DOTS.get(self.site.replace("️", ""))
 
     def set_site(self, site):
+        self.setToolTip(site_label(site) if site else "")  # its name, on hover only
         if site == self.site:
             return
         self.site = site
@@ -857,6 +918,90 @@ class SiteMark(QWidget):
             painter.setPen(QPen(QColor(DISABLED), 1) if color == SITE_DOTS["⚫"] else Qt.NoPen)
             painter.setBrush(QColor(color))
             painter.drawEllipse(rect)
+
+
+# Names for the default circle sites, in the Saved card's site dropdown
+SITE_NAMES = {"🔴": "Red", "🟠": "Orange", "🟡": "Yellow", "🟢": "Green", "🔵": "Blue",
+              "🟣": "Purple", "🟤": "Brown", "⚫": "Black", "⚪": "White"}
+
+
+def site_dot_color(site):
+    """The colour a default circle site is drawn in, or None for any other site."""
+    return SITE_DOTS.get(site.replace("️", ""))
+
+
+SITE_CUSTOM_NAMES = {}  # names given in Manage Site Icons, {site: name}; loaded at startup
+
+
+def site_default_name(site):
+    """A site's name before it's renamed: "Red" for 🔴, else the site itself."""
+    return SITE_NAMES.get(site.replace("️", ""), site)
+
+
+def site_label(site):
+    """A site's name: as renamed in Manage Site Icons, else its default; "No site" for none."""
+    if not site:
+        return "No site"
+    return SITE_CUSTOM_NAMES.get(site) or site_default_name(site)
+
+
+def site_list_text(site):
+    """
+    A site in a list next to its dot: its name. A site with no dot (its
+    rows show the site's own text) also shows that text: "PS  ·  GGPoker".
+    """
+    name = site_label(site)
+    return name if not site or site_dot_color(site) or name == site else f"{site}  ·  {name}"
+
+
+def _sites_pixmap(sites, height, scale, text_color, more=0):
+    """
+    Sites in a row, as the site marks draw them: coloured dots, a ring for
+    "no site", other sites as text; then "+more". Drawn at scale for sharp
+    high-DPI display. Returns (pixmap, logical width).
+    """
+    font = ui_font(12, QFont.DemiBold)
+    fm = QFontMetrics(font)
+    dot, gap = 10, 5
+    items = [(site, dot if not site or site_dot_color(site) else fm.horizontalAdvance(site)) for site in sites]
+    if more:
+        items.append((None, fm.horizontalAdvance(f"+{more}")))
+    width = max(1, sum(w for _s, w in items) + gap * (len(items) - 1))
+    pixmap = QPixmap(round(width * scale), round(height * scale))
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.scale(scale, scale)
+    painter.setFont(font)
+    x = 0
+    for site, w in items:
+        color = site_dot_color(site) if site else None
+        rect = QRectF(x, (height - dot) / 2, dot, dot)
+        if site is None or (site and not color):
+            painter.setPen(QColor(text_color))
+            painter.drawText(QRectF(x, 0, w, height), Qt.AlignCenter, site or f"+{more}")
+        elif not site:
+            painter.setPen(QPen(QColor(DISABLED), 1.5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(rect.adjusted(0.75, 0.75, -0.75, -0.75))
+        else:
+            # Light and dark dots need an outline to show on either background
+            painter.setPen(QPen(QColor(DISABLED), 1) if color in (SITE_DOTS["⚫"], SITE_DOTS["⚪"]) else Qt.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(rect)
+        x += w + gap
+    painter.end()
+    return pixmap, width
+
+
+def sites_icon(sites, text_color=TEXT, more=0, height=16):
+    """_sites_pixmap() as an icon, sharp at any display scale. Returns (icon, QSize)."""
+    icon = QIcon()
+    width = 0
+    for scale in (1, 2, 3):
+        pixmap, width = _sites_pixmap(sites, height, scale, text_color, more)
+        icon.addPixmap(pixmap)
+    return icon, QSize(math.ceil(width), height)
 
 
 class TagStrip(QWidget):
@@ -940,6 +1085,37 @@ class DropdownButton(QPushButton):
         painter.drawPolyline(QPointF(x - 3.5, y - 1.75), QPointF(x, y + 1.75), QPointF(x + 3.5, y - 1.75))
 
 
+class SiteButton(DropdownButton):
+    """
+    The site dropdown's button: "All sites", or while sites are picked,
+    their dots (and "+N" past MAX_SHOWN) on white, drawn left of the chevron.
+    """
+    MAX_SHOWN = 3
+
+    def __init__(self, text="All sites"):
+        super().__init__(text)
+        self._marks = None   # (icon, size) while sites are picked
+
+    def show_sites(self, sites):
+        if sites:
+            shown = sites[:self.MAX_SHOWN]
+            self._marks = sites_icon(shown, BG, more=len(sites) - len(shown))
+            self.setText("")
+            self.setFixedWidth(14 + self._marks[1].width() + 34)
+        else:
+            self._marks = None
+            self.setText("All sites")
+            self.setMinimumWidth(0)
+            self.setMaximumWidth(16777215)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._marks:
+            icon, size = self._marks
+            top = (self.height() - size.height()) // 2
+            icon.paint(QPainter(self), 14, top, size.width(), size.height())
+
+
 class FilterMenu(QMenu):
     """
     The Saved card's filter dropdown. Ticking a filter leaves the menu open,
@@ -968,6 +1144,39 @@ class FilterMenu(QMenu):
             self.activeAction().trigger()
             return
         super().keyPressEvent(event)
+
+
+class SiteMenu(FilterMenu):
+    """
+    The site dropdown: a FilterMenu that draws each site's dot between the
+    tick box and its name (an action's own icon would replace the tick box).
+    An action's data is its site ("" for No site); "All sites" has none.
+    """
+    DOT_X = 32   # the item text is pushed right to make room (see _STYLESHEET)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("SiteMenu")
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        for action in self.actions():
+            site = action.data()
+            if not isinstance(site, str) or (site and not site_dot_color(site)):
+                continue
+            rect = self.actionGeometry(action)
+            dot = QRectF(rect.left() + self.DOT_X, rect.center().y() - 4.5, 10, 10)
+            color = site_dot_color(site) if site else None
+            if not color:  # No site: a ring, like its timers' rows
+                painter.setPen(QPen(QColor(DISABLED), 1.5))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawEllipse(dot.adjusted(0.75, 0.75, -0.75, -0.75))
+            else:
+                painter.setPen(QPen(QColor(DISABLED), 1) if color == SITE_DOTS["⚫"] else Qt.NoPen)
+                painter.setBrush(QColor(color))
+                painter.drawEllipse(dot)
 
 
 class SortHeading(QLabel):
@@ -1078,6 +1287,7 @@ class TableCard(QFrame):
         title_row.addWidget(make_label(title, 15, QFont.DemiBold))
         self.badge = make_badge()
         title_row.addWidget(self.badge)
+        self.title_row = title_row
         self.header_row.addWidget(title_box, 0, Qt.AlignTop)
         layout.addWidget(header)
 
@@ -1096,6 +1306,7 @@ class TableCard(QFrame):
                 heading = make_label(text, 12, QFont.Medium, MUTED)
             cells.append(heading)
         lay_out_cells(heads_row, cells, columns)
+        self.heading_cells = cells
         layout.addWidget(heads)
 
         self.list = RowList(row_height, empty_text, grows)
@@ -1130,7 +1341,7 @@ class SavedRow(QWidget):
         name_row.addWidget(ElidedLabel(entry["name"]), 1)
 
         tags = TagStrip(entry.get("filters", []))
-        when = make_label(saved_time_text(entry), 15)
+        when = make_label(saved_time_text(entry, main_win.time_shift), 15)
 
         status = QWidget()
         status_row = QHBoxLayout(status)
@@ -1247,7 +1458,7 @@ class RunningRow(QWidget):
             self._level = level
             set_color(self.time, colors["text"])
         self.time.setText(format_hms(self.remaining))
-        self.ends.setText(datetime.fromtimestamp(self.end_time).strftime("%H:%M"))
+        self.ends.setText(stamp_text(self.end_time))
         self.bar.set_value(self.remaining / self.total, colors["track"], colors["fill"])
         # Taking off the last minute would end it on the spot
         self.btn_less.setEnabled(self.remaining > 60)
@@ -1368,7 +1579,7 @@ class Timeline(QWidget):
             return
         if self._card is None:
             self._card = TimelineCard(self)
-        rows = [(row.entry["name"], datetime.fromtimestamp(row.end_time).strftime("%H:%M"),
+        rows = [(row.entry["name"], stamp_text(row.end_time),
                  format_short(row.remaining), URGENCY[self.main_win.urgency(row.remaining)])
                 for row, _x in hovered]
         middle = sum(x for _row, x in hovered) / len(hovered)
@@ -1398,7 +1609,7 @@ class Timeline(QWidget):
             if x >= w:
                 break
             painter.fillRect(QRectF(x, 0, 1, h - 20), QColor(LINE))
-            text = f"{t:%H:%M}"
+            text = clock_text(t.hour, t.minute, short=True)
             width = fm.horizontalAdvance(text)
             left = min(x - width / 2, w - width)
             if left > now_width + 8:  # not on top of "Now"
@@ -1478,7 +1689,7 @@ class TimelineCard(QWidget):
         self.rows, self.more = rows[:self.MAX_ROWS], max(0, len(rows) - self.MAX_ROWS)
         names, small = QFontMetrics(self.name_font), QFontMetrics(self.small_font)
         self.name_width = min(self.NAME_WIDTH, max(names.horizontalAdvance(r[0]) for r in self.rows))
-        self.ends_width = small.horizontalAdvance("00:00")
+        self.ends_width = max(small.horizontalAdvance(r[1]) for r in self.rows)
         self.time_width = max(names.horizontalAdvance(r[2]) for r in self.rows)
         width = 2 * self.PAD + 12 + 7 + 8 + self.name_width + 14 + self.ends_width + 14 + self.time_width + 12
         height = 2 * self.PAD + self.ROW * (len(self.rows) + (1 if self.more else 0))
@@ -1533,12 +1744,15 @@ class TimerDialog(QDialog):
     def __init__(self, parent,
                  on_add=None, on_save=None,
                  entry: dict=None,
-                 filters: list=None, sites: list=None):
+                 filters: list=None, sites: list=None, shift: int=0):
         """
         If entry is None → “Add” mode → call on_add(entry, secs).
         If entry is a dict → “Edit” mode → populate fields, call on_save() on OK.
+        shift is Settings' hour shift: alarm times are shown and typed with it
+        applied, and stored without it.
         """
         super().__init__(parent)
+        self.shift   = shift
         self.on_add  = on_add
         self.on_save = on_save
         self.is_edit = entry is not None
@@ -1593,13 +1807,22 @@ class TimerDialog(QDialog):
         lay.addWidget(QLabel("Minutes:"))
         self.sp_min = QSpinBox(); self.sp_min.setRange(0,59)
         lay.addWidget(self.sp_min)
-        # prefill
+        # On the 12-hour clock an alarm's hour is 1–12 plus AM/PM
+        self.cb_ampm = QComboBox()
+        self.cb_ampm.addItems(["AM", "PM"])
+        # The dialog is a fixed size, so keep its room while a countdown hides it
+        policy = self.cb_ampm.sizePolicy()
+        policy.setRetainSizeWhenHidden(not CLOCK_24H)
+        self.cb_ampm.setSizePolicy(policy)
+        lay.addWidget(self.cb_ampm)
+        # prefill: a saved alarm shows its time with Settings' hour shift applied
         if self.mode=="countdown":
-            self.sp_hr.setValue(self.entry.get("hours",0))
+            self._show_hour_as("countdown", self.entry.get("hours",0))
             self.sp_min.setValue(self.entry.get("minutes",0))
         else:
-            self.sp_hr.setValue(self.entry.get("alarm_hour",0))
-            self.sp_min.setValue(self.entry.get("alarm_minute",0))
+            hour, minute = shifted_alarm(self.entry, self.shift) if self.is_edit else (0, 0)
+            self._show_hour_as("alarm", hour)
+            self.sp_min.setValue(minute)
         main_layout.addWidget(grp)
 
         # ── Filters ──
@@ -1635,18 +1858,22 @@ class TimerDialog(QDialog):
 
         self.site_combo = QComboBox()
         self.site_combo.setEditable(False)  # prevent free‐form typing
-        self.site_combo.addItem("")  # blank = no site
+        self.site_combo.addItem("None", "")  # no site
 
-        # Populate only from the current user-managed list
+        # Populate only from the current user-managed list: each site's dot
+        # (Qt 5 draws emoji in grey) and its name, with the site as the data
         for icon in self.sites:
-            self.site_combo.addItem(icon)
+            if site_dot_color(icon):
+                self.site_combo.addItem(sites_icon([icon], height=14)[0], site_list_text(icon), icon)
+            else:
+                self.site_combo.addItem(site_list_text(icon), icon)
 
         # If in edit‐mode, preselect the timer’s existing site
         if self.is_edit:
-            self.site_combo.setCurrentText(self.entry.get("site", ""))
+            self.site_combo.setCurrentIndex(max(0, self.site_combo.findData(self.entry.get("site", ""))))
 
         # Keep it a reasonable width
-        self.site_combo.setMaximumWidth(120)
+        self.site_combo.setMaximumWidth(200)
         lay_site.addWidget(self.site_combo)
 
         main_layout.addWidget(grp_site)
@@ -1674,12 +1901,33 @@ class TimerDialog(QDialog):
         self.setFixedSize(self.sizeHint())
 
     def _update_label(self, _):
+        hour = self._hour()
         if self.rd_cd.isChecked():
             self.lbl_dyn.setText("Duration:")
             self.mode = "countdown"
         else:
             self.lbl_dyn.setText("Time:")
             self.mode = "alarm"
+        self._show_hour_as(self.mode, hour)
+
+    def _hour(self):
+        """The hours box as a number of hours (countdown) or a 0–23 hour (alarm)."""
+        value = self.sp_hr.value()
+        if self.sp_hr.minimum() == 1:  # 12-hour alarm entry
+            return value % 12 + (12 if self.cb_ampm.currentIndex() == 1 else 0)
+        return value
+
+    def _show_hour_as(self, mode, hour):
+        """Set up the hours box for mode (12-hour alarms get AM/PM) and put hour in it."""
+        twelve = mode == "alarm" and not CLOCK_24H
+        self.cb_ampm.setVisible(twelve)
+        if twelve:
+            self.sp_hr.setRange(1, 12)
+            self.sp_hr.setValue(hour % 12 or 12)
+            self.cb_ampm.setCurrentIndex(1 if hour >= 12 else 0)
+        else:
+            self.sp_hr.setRange(0, 23)
+            self.sp_hr.setValue(hour)
 
     def _on_select_all(self, chk):
         st = Qt.Checked if chk else Qt.Unchecked
@@ -1735,15 +1983,17 @@ class TimerDialog(QDialog):
                 return
             data.update(type="countdown",hours=hrs,minutes=mins)
         else:
-            ah,am = self.sp_hr.value(),self.sp_min.value()
+            # It rings at the time typed, but is stored without Settings'
+            # hour shift, so it moves with the rest when the shift changes
+            ah,am = self._hour(),self.sp_min.value()
             secs = seconds_until(ah, am)
-            data.update(type="alarm",alarm_hour=ah,alarm_minute=am)
+            data.update(type="alarm",alarm_hour=(ah - self.shift) % 24,alarm_minute=am)
 
         chosen = [ self.lst.item(i).text()
                    for i in range(self.lst.count())
                    if self.lst.item(i).checkState()==Qt.Checked ]
         data["filters"]=chosen
-        data["site"] = self.site_combo.currentText().strip()
+        data["site"] = (self.site_combo.currentData() or "").strip()
 
         if self.is_edit:
             # update the passed-in dict
@@ -1760,43 +2010,59 @@ class TimerDialog(QDialog):
 
 
 class AddTimerDialog(TimerDialog):
-    def __init__(self, parent, on_add, filters, sites):
+    def __init__(self, parent, on_add, filters, sites, shift=0):
         super().__init__(parent,
                          on_add=on_add,
                          on_save=None,
                          entry=None,
                          filters=filters,
-                         sites=sites)
-
-
+                         sites=sites,
+                         shift=shift)
 
 
 class EditTimerDialog(TimerDialog):
-    def __init__(self, parent, entry, filters, sites, on_save):
+    def __init__(self, parent, entry, filters, sites, on_save, shift=0):
         super().__init__(parent,
                          on_add=None,
                          on_save=on_save,
                          entry=entry,
                          filters=filters,
-                         sites=sites)
+                         sites=sites,
+                         shift=shift)
+
+
+class ShiftSpinBox(QSpinBox):
+    """Hours of shift, signed: −2 h, 0 h, +1 h."""
+    def __init__(self):
+        super().__init__()
+        self.setRange(-MAX_TIME_SHIFT, MAX_TIME_SHIFT)
+
+    def textFromValue(self, value):
+        return shift_text(value)
+
+    def valueFromText(self, text):
+        digits = "".join(c for c in text if c.isdigit())
+        value = int(digits) if digits else 0
+        return -value if "-" in text or "−" in text else value
+
+    def validate(self, text, pos):
+        stripped = text.replace("h", "").replace(" ", "")
+        if stripped in ("", "+", "-", "−"):
+            return QValidator.Intermediate, text, pos
+        if stripped.lstrip("+-−").isdigit() and abs(self.valueFromText(text)) <= MAX_TIME_SHIFT:
+            return QValidator.Acceptable, text, pos
+        return QValidator.Invalid, text, pos
 
 
 class SettingsDialog(QDialog):
-    def __init__(
-        self,
-        parent,
-        current_yellow: int,
-        current_red: int,
-        current_popup: bool,
-        current_sound: bool,
-        current_ontop: dict,
-        current_sites: list,
-        current_hours: int
-    ):
+    def __init__(self, parent, current):
+        """current: the values load_settings() gives."""
         super().__init__(parent)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self.setWindowTitle("Settings")
-        self.site_icons = list(current_sites)
+        self.site_icons = list(current["sites"])
+        current_yellow, current_red = current["yellow"], current["red"]
+        current_ontop, current_hours = current["ontop"], current["upcoming_hours"]
 
         # ─── Color Thresholds ───
         grp_thresh = QGroupBox("Color Thresholds")
@@ -1819,18 +2085,38 @@ class SettingsDialog(QDialog):
         # ─── Timer Alert ───
         grp_alert = QGroupBox("Timer Alert")
         v_alert = QVBoxLayout(grp_alert)
-        self.radio_popup = QRadioButton("Popup only")
-        self.radio_sound = QRadioButton("Sound only")
-        self.radio_both  = QRadioButton("Both popup and sound")
-        v_alert.addWidget(self.radio_popup)
-        v_alert.addWidget(self.radio_sound)
-        v_alert.addWidget(self.radio_both)
-        if current_popup and current_sound:
-            self.radio_both.setChecked(True)
-        elif current_sound:
-            self.radio_sound.setChecked(True)
-        else:
-            self.radio_popup.setChecked(True)
+        self.chk_sound = QCheckBox("Ring until dismissed")
+        self.chk_sound.setChecked(current["sound"])
+        v_alert.addWidget(self.chk_sound)
+        hl = QHBoxLayout()
+        hl.addWidget(QLabel("Snooze adds (min):"))
+        self.spin_snooze = QSpinBox()
+        self.spin_snooze.setRange(1, MAX_SNOOZE_MINUTES)
+        self.spin_snooze.setValue(current["snooze"])
+        hl.addWidget(self.spin_snooze)
+        v_alert.addLayout(hl)
+
+        # ─── Clock ───
+        grp_clock = QGroupBox("Clock")
+        v_clock = QVBoxLayout(grp_clock)
+        hl = QHBoxLayout()
+        self.radio_12h = QRadioButton("12-hour (7:30 PM)")
+        self.radio_24h = QRadioButton("24-hour (19:30)")
+        (self.radio_24h if current["clock_24h"] else self.radio_12h).setChecked(True)
+        hl.addWidget(self.radio_12h)
+        hl.addWidget(self.radio_24h)
+        hl.addStretch()
+        v_clock.addLayout(hl)
+        hl = QHBoxLayout()
+        hl.addWidget(QLabel("Shift saved alarms:"))
+        self.spin_shift = ShiftSpinBox()
+        self.spin_shift.setValue(current["time_shift"])
+        hl.addWidget(self.spin_shift)
+        hl.addStretch()
+        v_clock.addLayout(hl)
+        v_clock.addWidget(make_label(
+            "Moves every saved alarm, e.g. for another time zone. Timers saved\n"
+            "while it's on move back with the rest when it's set to 0 h.", 12, color=MUTED))
 
         # ─── Upcoming ───
         grp_upcoming = QGroupBox("Upcoming")
@@ -1870,6 +2156,8 @@ class SettingsDialog(QDialog):
         split_views = QHBoxLayout()
         split_views.addWidget(grp_upcoming)
         split_views.addWidget(grp_popout)
+        split_clock = QHBoxLayout()
+        split_clock.addWidget(grp_clock)
 
         # ─── OK / Cancel ───
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -1879,6 +2167,7 @@ class SettingsDialog(QDialog):
         main_layout.setContentsMargins(12, 12, 12, 12)
         main_layout.addLayout(split)
         main_layout.addLayout(split_views)
+        main_layout.addLayout(split_clock)
         main_layout.addWidget(buttons)
 
         buttons.accepted.connect(self._on_ok)
@@ -1909,16 +2198,18 @@ class SettingsDialog(QDialog):
         dlg.exec_()
 
     def get_values(self):
-        y   = self.spin_yellow.value()
-        r   = self.spin_red.value()
-        if self.radio_both.isChecked():
-            popup, sound = True, True
-        elif self.radio_sound.isChecked():
-            popup, sound = False, True
-        else:
-            popup, sound = True, False
-        ontop = {kind: chk.isChecked() for kind, chk in self.chk_ontop.items()}
-        return y, r, popup, sound, ontop, self.site_icons, self.spin_hours.value()
+        """The values, as a dict like load_settings() gives (without popup_x/popup_y)."""
+        return {
+            "yellow": self.spin_yellow.value(),
+            "red": self.spin_red.value(),
+            "sound": self.chk_sound.isChecked(),
+            "ontop": {kind: chk.isChecked() for kind, chk in self.chk_ontop.items()},
+            "sites": self.site_icons,
+            "upcoming_hours": self.spin_hours.value(),
+            "clock_24h": self.radio_24h.isChecked(),
+            "snooze": self.spin_snooze.value(),
+            "time_shift": self.spin_shift.value(),
+        }
 
 
 class MainWindow(QWidget):
@@ -1926,21 +2217,14 @@ class MainWindow(QWidget):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{VERSION}")
 
-        # LOAD all 9 values now (including site_icons)
-        y_min, r_min, popup, sound, ontop, popup_x, popup_y, site_icons, upcoming_hours = load_settings()
-        self.yellow_threshold = y_min * 60
-        self.red_threshold    = r_min * 60
-        self.alert_popup      = popup
-        self.alert_sound      = sound
-        self.popout_ontop     = ontop  # {"running": bool, "upcoming": bool}
-        self.popout_x         = popup_x
-        self.popout_y         = popup_y
-        self.upcoming_hours   = upcoming_hours
+        settings = load_settings()
+        self.popout_x         = settings["popup_x"]
+        self.popout_y         = settings["popup_y"]
+        self._use_settings(settings)
+        SITE_CUSTOM_NAMES.clear()
+        SITE_CUSTOM_NAMES.update(load_site_names())
 
         self.saved_timers = self._load_saved_timers()
-
-        # store the user’s curated icon list
-        self.site_icons = site_icons
 
         # Try reading filters from settings.json first
         loaded = load_filters()
@@ -1954,10 +2238,13 @@ class MainWindow(QWidget):
             self.filter_order = sorted(initial_filters)
 
         self.active_filters = []   # empty means show all
+        self.active_sites = []     # likewise for sites ("" is "No site")
+        self._site_actions = {}    # site (None for "All sites") -> its menu item
         self.active_running = []   # RunningRow widgets
         self.saved_rows = []
         self._filter_actions = {}  # filter name (None for "All") -> its menu item
-        self._finish_popups = []   # open "Timer Finished" boxes (kept alive here)
+        self._finish_popups = []   # open AlarmPopups, oldest first (kept alive here)
+        self._ringer = Ringer(self)
         self._bulk = False         # True while starting/cancelling several timers at once
         self.popouts = {}          # "running"/"upcoming" -> its pop-out, once opened
         prefs = load_sort_prefs()
@@ -1998,6 +2285,27 @@ class MainWindow(QWidget):
             self.resize(width, height)
             self.move(avail.x() + (avail.width() - width) // 2,
                       avail.y() + max(0, (avail.height() - height - 32) // 2))
+
+    def _use_settings(self, settings):
+        """Take on the values from load_settings() or the Settings dialog."""
+        global CLOCK_24H
+        self.yellow_threshold = settings["yellow"] * 60
+        self.red_threshold    = settings["red"] * 60
+        self.alert_sound      = settings["sound"]
+        self.popout_ontop     = settings["ontop"]  # {"running": bool, "upcoming": bool}
+        self.upcoming_hours   = settings["upcoming_hours"]
+        self.site_icons       = settings["sites"]  # the user's curated icon list
+        self.snooze_minutes   = settings["snooze"]
+        self.time_shift       = settings["time_shift"]
+        CLOCK_24H             = settings["clock_24h"]
+
+    def show_main_window(self):
+        """Bring this window to the front, out of the taskbar if it's minimised (the pop-outs' slug button)."""
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def _corner_button(self, icon, tooltip, on_click):
         """A small button in a card's top-right corner: Settings, or a pop-out."""
@@ -2058,6 +2366,19 @@ class MainWindow(QWidget):
             "Saved", SAVED_COLUMNS,
             [("Name", "name"), ("Filters", None), ("Alarm", "alarm"), ("Status", "status"), ("", None)],
             SavedRow.HEIGHT, "No saved timers", self._sort_saved_by)
+        # While Settings' hour shift is on, a pill by the count says so, with
+        # a menu to change it on the spot
+        self.btn_shift = QPushButton()
+        self.btn_shift.setObjectName("ShiftPill")
+        self.btn_shift.setFont(ui_font(12, QFont.DemiBold))
+        self.btn_shift.setCursor(Qt.PointingHandCursor)
+        self.btn_shift.setFocusPolicy(Qt.TabFocus)
+        self.btn_shift.setIcon(make_icon("clock", "#eccc84", 12, 2.4))
+        self.btn_shift.setIconSize(QSize(12, 12))
+        self.shift_menu = QMenu(self)
+        self.btn_shift.setMenu(self.shift_menu)
+        self.shift_menu.aboutToShow.connect(self._fill_shift_menu)
+        card.title_row.addWidget(self.btn_shift)
         # The filter dropdown, named after the active filters, then the
         # "3 of 7 · clear" count while any are on
         self.filter_menu = FilterMenu(self)
@@ -2065,12 +2386,20 @@ class MainWindow(QWidget):
         self.btn_filters.setProperty("dropdown", "true")
         self.btn_filters.setMenu(self.filter_menu)
         card.header_row.addWidget(self.btn_filters, 0, Qt.AlignTop)
-        self.lbl_filter_count = make_label("", 12, color=MUTED)
-        self.lbl_filter_count.setFixedHeight(34)
+        # The site dropdown: the same, for the timers' sites
+        self.site_menu = SiteMenu(self)
+        self.btn_sites = pill_button("All sites", height=34, cls=SiteButton)
+        self.btn_sites.setProperty("dropdown", "true")
+        self.btn_sites.setMenu(self.site_menu)
+        self.site_menu.aboutToShow.connect(self._fill_site_menu)
+        card.header_row.addWidget(self.btn_sites, 0, Qt.AlignTop)
+        # "3 of 7 · clear" goes in the empty heading over the row buttons, so
+        # the header has room for both dropdowns
+        self.lbl_filter_count = card.heading_cells[-1]
+        self.lbl_filter_count.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_filter_count.setTextFormat(Qt.RichText)
         self.lbl_filter_count.setTextInteractionFlags(Qt.LinksAccessibleByMouse | Qt.LinksAccessibleByKeyboard)
-        self.lbl_filter_count.linkActivated.connect(self._clear_filters)
-        card.header_row.addWidget(self.lbl_filter_count, 0, Qt.AlignTop)
+        self.lbl_filter_count.linkActivated.connect(self._clear_all_filters)
         card.header_row.addStretch()
         self.btn_start_visible = pill_button("Start all", "play", height=34, icon_size=12)
         self.btn_start_visible.clicked.connect(self._start_all_timers)
@@ -2083,7 +2412,37 @@ class MainWindow(QWidget):
                                   0, Qt.AlignVCenter)
         card.show_sort(*self.saved_sort)
         self.saved_card = card
+        self._show_shift()
         return card
+
+    def _show_shift(self):
+        """Show the shift pill while saved alarms are shifted."""
+        shift = self.time_shift
+        self.btn_shift.setVisible(shift != 0)
+        self.btn_shift.setText(f" {shift_text(shift)}")
+        self.btn_shift.setToolTip(f"Saved alarms show {shift_text(shift)} from when they were saved "
+                                  "(Settings › Clock). Click to change.")
+        self.btn_shift.setAccessibleName(self.btn_shift.toolTip())
+
+    def _fill_shift_menu(self):
+        menu = self.shift_menu
+        menu.clear()
+        shift = self.time_shift
+        for text, value in (("1 h earlier", shift - 1), ("1 h later", shift + 1), ("Back to 0 h", 0)):
+            action = menu.addAction(text, lambda v=value: self._set_time_shift(v))
+            action.setEnabled(abs(value) <= MAX_TIME_SHIFT)
+        menu.addSeparator()
+        menu.addAction("Settings…", self.open_settings_dialog)
+
+    def _set_time_shift(self, shift):
+        """Shift every saved alarm by this many hours (running timers keep their end times)."""
+        self.time_shift = shift
+        save_setting("time_shift", shift)
+        self._show_shift()
+        self._refresh_saved_list()
+        dlg = getattr(self, "_settings_dialog", None)
+        if dlg is not None:
+            dlg.spin_shift.setValue(shift)
 
     def _show_legend(self):
         """The timeline's legend, using the thresholds from Settings."""
@@ -2216,17 +2575,92 @@ class MainWindow(QWidget):
             btn.setIcon(make_icon("filter", BG if active else TEXT))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        if active:
+        self._sync_site_button()
+        narrowed = active or bool(self.active_sites)
+        if narrowed:
             shown = len(self._visible_saved())
             self.lbl_filter_count.setText(
                 f'{shown} of {len(self.saved_timers)} · <a href="clear" style="color:{TEXT}">clear</a>')
-        self.lbl_filter_count.setVisible(active)
+        self.lbl_filter_count.setVisible(narrowed)
 
-    def _filter_summary(self, max_width=160):
+    def _site_options(self):
+        """
+        The sites the site dropdown offers: the managed site icons, then any
+        other site a saved timer has, then "" (No site) if a timer has none.
+        """
+        used = [e.get("site", "") for e in self.saved_timers]
+        options = list(self.site_icons) + [s for s in dict.fromkeys(used) if s and s not in self.site_icons]
+        return options + ([""] if "" in used else [])
+
+    def _fill_site_menu(self):
+        """(Re)fill the site dropdown as it opens, so it lists the sites in use now."""
+        menu = self.site_menu
+        menu.clear()
+        self._site_actions = {None: menu.addAction("All sites")}
+        self._site_actions[None].triggered.connect(self._clear_sites)
+        options = self._site_options()
+        if options:
+            menu.addSeparator()
+        for site in options:
+            action = menu.addAction(site_list_text(site).replace("&", "&&"))
+            action.setData(site)  # SiteMenu draws its dot
+            action.triggered.connect(lambda _checked=False, s=site: self._toggle_site(s))
+            self._site_actions[site] = action
+        for action in self._site_actions.values():
+            action.setCheckable(True)
+        menu.addSeparator()
+        menu.addAction("Manage site icons…", self.open_manage_site_icons_dialog)
+        self._sync_site_menu()
+
+    def _sync_site_menu(self):
+        for site, action in self._site_actions.items():
+            action.setChecked(not self.active_sites if site is None else site in self.active_sites)
+
+    def _sync_site_button(self):
+        """Show the chosen sites on the site dropdown: white with their dots while any are on."""
+        btn = self.btn_sites
+        sites = self.active_sites
+        active = bool(sites)
+        btn.show_sites(sites)
+        btn.setToolTip("Sites: " + ", ".join(site_label(s) for s in sites) if active
+                       else "Filter the saved timers by site")
+        btn.setAccessibleName(btn.toolTip())
+        if btn.property("filtering") != active:
+            btn.setProperty("filtering", active)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _toggle_site(self, site):
+        if site in self.active_sites:
+            self.active_sites.remove(site)
+        else:
+            # Keep them in the same order as the menu
+            self.active_sites = [s for s in self._site_options() if s in self.active_sites or s == site]
+        self._refresh_saved_list()
+        self._sync_site_menu()
+
+    def _clear_sites(self, *_):
+        self.active_sites = []
+        self._refresh_saved_list()
+        self._sync_site_menu()
+
+    def _clear_all_filters(self, *_):
+        """The "clear" link: show every saved timer again."""
+        self.active_filters = []
+        self.active_sites = []
+        self._refresh_saved_list()
+
+    def open_manage_site_icons_dialog(self):
+        icons = list(self.site_icons)
+        dlg = ManageSiteIconsDialog(self, icons, on_done=lambda: self._set_site_icons(list(icons)))
+        dlg.exec_()
+
+    def _filter_summary(self, max_width=100):
         """
         The dropdown's label: "All", or as many active filter names as fit,
         then "+N". max_width keeps the Saved card's header (which also holds
-        New timer and Settings) inside the window's default width.
+        the site dropdown, New timer and Settings) inside the window's
+        default width.
         """
         names = self.active_filters
         if not names:
@@ -2253,11 +2687,13 @@ class MainWindow(QWidget):
         self._refresh_saved_list()
 
     def _visible_saved(self):
-        """Saved timers that match any active filter (all of them when none is on)."""
-        if not self.active_filters:
-            return list(self.saved_timers)
+        """
+        Saved timers that match any active filter and any active site (no
+        active filters, or sites, lets every timer through on that count).
+        """
         return [e for e in self.saved_timers
-                if any(f in self.active_filters for f in e.get("filters", []))]
+                if (not self.active_filters or any(f in self.active_filters for f in e.get("filters", [])))
+                and (not self.active_sites or e.get("site", "") in self.active_sites)]
 
     def _running_entries(self):
         return {id(row.entry) for row in self.active_running}
@@ -2272,10 +2708,14 @@ class MainWindow(QWidget):
         else:  # alarm time; any older countdown entries go after the alarms, shortest first
             def sort_key(e):
                 if e["type"] == "alarm":
-                    minutes = e.get("alarm_hour", 0) * 60 + e.get("alarm_minute", 0)
+                    hour, minute = shifted_alarm(e, self.time_shift)
+                    minutes = hour * 60 + minute
                 else:
                     minutes = e.get("hours", 0) * 60 + e.get("minutes", 0)
                 return e["type"] != "alarm", minutes, e["name"].casefold()
+        # Never stay narrowed to a site no timer has and the menu no longer lists
+        options = self._site_options()
+        self.active_sites = [s for s in self.active_sites if s in options]
         visible = sorted(self._visible_saved(), key=sort_key, reverse=descending)
 
         rows = self.saved_card.list
@@ -2286,7 +2726,8 @@ class MainWindow(QWidget):
             rows.add(row)
             self.saved_rows.append(row)
         rows.placeholder.setText(
-            "No saved timers for the selected filters" if self.active_filters else "No saved timers")
+            "No saved timers for the selected filters" if self.active_filters or self.active_sites
+            else "No saved timers")
         self.saved_card.badge.setText(str(len(self.saved_timers)))
         self._sync_filter_menu()
         self._update_saved_status()
@@ -2299,7 +2740,8 @@ class MainWindow(QWidget):
             is_running = id(row.entry) in running
             row.set_running(is_running)
             idle += not is_running
-        self.btn_start_visible.setText(f" Start {idle}" if self.active_filters else " Start all")
+        narrowed = self.active_filters or self.active_sites
+        self.btn_start_visible.setText(f" Start {idle}" if narrowed else " Start all")
         self.btn_start_visible.setEnabled(idle > 0)
 
     def _sort_saved_by(self, key):
@@ -2340,7 +2782,7 @@ class MainWindow(QWidget):
         if entry["type"] == "countdown":
             total = entry.get("hours", 0) * 3600 + entry.get("minutes", 0) * 60
         else:
-            total = seconds_until(entry.get("alarm_hour", 0), entry.get("alarm_minute", 0))
+            total = seconds_until(*shifted_alarm(entry, self.time_shift))
 
         self._add_running_widget(entry, total)
         return True
@@ -2358,7 +2800,8 @@ class MainWindow(QWidget):
             entry,
             self.filter_order[:],
             self.site_icons,
-            on_save=self._on_edit_save
+            on_save=self._on_edit_save,
+            shift=self.time_shift
         )
         dlg.exec_()
 
@@ -2387,7 +2830,8 @@ class MainWindow(QWidget):
             self,
             self._on_add_new_timer,
             self.filter_order[:],
-            self.site_icons
+            self.site_icons,
+            shift=self.time_shift
         )
         dlg.exec_()
 
@@ -2400,7 +2844,8 @@ class MainWindow(QWidget):
                 entry = {
                     "name": entry["name"],
                     "type": "alarm",
-                    "alarm_hour": target.hour,
+                    # stored without the hour shift, like TimerDialog's alarms
+                    "alarm_hour": (target.hour - self.time_shift) % 24,
                     "alarm_minute": target.minute,
                     "filters": entry.get("filters", []),
                     "site": entry.get("site", "")
@@ -2464,30 +2909,43 @@ class MainWindow(QWidget):
         self._refresh_overview()
 
     def _alert_finished(self, entry):
-        if self.alert_sound:
-            QApplication.beep()
-        if not self.alert_popup:
-            return
-        # A top-level, non-modal box: it stays visible while the main window is
-        # minimised, and each finished timer gets its own box instead of
-        # nesting inside (and blocking) the previous one.
-        msg = QMessageBox()
-        msg.setWindowTitle("Timer Finished")
-        msg.setText(f"Time for {entry['name']}!")
-        # The Information icon also plays the system sound, so tie it to the sound setting
-        msg.setIcon(QMessageBox.Information if self.alert_sound else QMessageBox.NoIcon)
-        msg.setWindowFlag(Qt.WindowStaysOnTopHint)
-        msg.setWindowModality(Qt.NonModal)
-        self._finish_popups.append(msg)
-        msg.finished.connect(lambda _res, m=msg: self._close_finish_popup(m))
-        msg.show()
-        msg.raise_()
-        msg.activateWindow()
+        """
+        A finished timer gets an AlarmPopup of its own, on top of everything,
+        that rings (if Settings says to) until OK or Snooze is clicked. Several
+        at once stack up, each a little below and right of the last.
+        """
+        popup = AlarmPopup(self, entry, time.time())
+        taken = {p.slot for p in self._finish_popups}
+        popup.place(next(i for i in range(len(taken) + 1) if i not in taken))
+        self._finish_popups.append(popup)
+        popup.closed.connect(self._close_finish_popup)
+        # Application-modal, so an open dialog (Add timer, a confirm…) can't
+        # block its buttons and leave it ringing; with several, the newest
+        # is answered first
+        popup.setWindowModality(Qt.ApplicationModal)
+        popup.show()
+        popup.raise_()
+        popup.activateWindow()
+        QApplication.alert(popup)  # flash it on the taskbar too
+        self._update_ringing()
 
-    def _close_finish_popup(self, msg):
-        if msg in self._finish_popups:
-            self._finish_popups.remove(msg)
-        msg.deleteLater()
+    def _close_finish_popup(self, popup, snooze):
+        if popup in self._finish_popups:
+            self._finish_popups.remove(popup)
+        popup.deleteLater()
+        self._update_ringing()
+        # The same timer again for the snooze time (as its button says); a
+        # saved one shows as Running again in the Saved card. Not if it was
+        # started again meanwhile: it's already counting down.
+        if snooze and not any(r.entry is popup.entry for r in self.active_running):
+            self._add_running_widget(popup.entry, popup.snooze_minutes * 60)
+
+    def _update_ringing(self):
+        """Ring while any alarm popup is open, if Settings says to."""
+        if self._finish_popups and self.alert_sound:
+            self._ringer.start()
+        else:
+            self._ringer.stop()
 
     def open_settings_dialog(self):
         # only allow one instance (checked first so a second click doesn't
@@ -2498,19 +2956,8 @@ class MainWindow(QWidget):
             return
 
         # 1) read the settings (the pop-out position isn't edited here any more)
-        y, r, popup, sound, ontop, _px, _py, sites, hours = load_settings()
-
-        # 2) create dialog, passing in the site_icons list
-        dlg = SettingsDialog(
-            self,
-            current_yellow=y,
-            current_red=r,
-            current_popup=popup,
-            current_sound=sound,
-            current_ontop=ontop,
-            current_sites=sites,
-            current_hours=hours
-        )
+        # 2) create the dialog with them
+        dlg = SettingsDialog(self, load_settings())
         dlg.setWindowModality(Qt.NonModal)
 
         # 3) when user hits OK, grab the values back from get_values()
@@ -2558,8 +3005,12 @@ class MainWindow(QWidget):
         self._refresh_saved_list()
 
     def _set_site_icons(self, site_icons):
+        """After Manage Site Icons changes the icons or their names."""
         self.site_icons = site_icons
         save_site_icons(site_icons)
+        self._refresh_saved_list()  # the site dropdown and dots' tooltips show the names
+        for row in self.active_running:
+            row.show_entry()
 
     def _clear_all_timers(self):
         if not self.active_running:
@@ -2582,6 +3033,7 @@ class MainWindow(QWidget):
 
     def closeEvent(self, event):
         self._save_window_geometry()
+        self._ringer.stop()
         # Running timers end with the app. The pop-out and finish boxes are
         # separate top-level windows, so quit explicitly or they'd keep a
         # hidden app running.
@@ -2611,33 +3063,20 @@ class MainWindow(QWidget):
         pop.show()
 
     def _apply_settings_from(self, dlg):
-        new_y, new_r, new_popup, new_sound, new_ontop, new_sites, new_hours = dlg.get_values()
+        values = dlg.get_values()
+        self._use_settings(values)
+        save_settings(values)
 
-        # update thresholds & flags
-        self.yellow_threshold = new_y * 60
-        self.red_threshold    = new_r * 60
-        self.alert_popup      = new_popup
-        self.alert_sound      = new_sound
-        self.popout_ontop     = new_ontop
-        self.upcoming_hours   = new_hours
-
-        # **new**: update your in-memory site_icons
-        self.site_icons = new_sites
-
-        save_settings(
-            new_y, new_r,
-            new_popup, new_sound,
-            new_ontop,
-            new_sites,
-            new_hours
-        )
-
-        # re-colour running timers for the new thresholds (alerts read self.alert_* directly)
+        # Re-colour running timers for the new thresholds and show times on
+        # the chosen clock (alerts read self.alert_sound directly)
         now = time.time()
         for row in self.active_running:
             row.refresh(now)
         self._show_legend()
+        self._show_shift()
+        self._refresh_saved_list()  # the clock and hour shift change saved times
         self._refresh_overview(now)
+        self._update_ringing()
         for kind in POPOUT_KEYS:
             self._apply_popout_ontop(kind)
 
@@ -2676,7 +3115,7 @@ class PopOutRow(QWidget):
         self.mark = SiteMark(7)
         self.name = ElidedLabel(px=13, weight=QFont.Medium)
         self.ends = make_label("", 12, color=MUTED)
-        self.ends.setFixedWidth(44)
+        self._clock = None  # the clock self.ends is sized for
         self.time = make_label("", 15)
         self.time.setFixedWidth(72)
         self.time.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -2695,7 +3134,10 @@ class PopOutRow(QWidget):
             set_color(self.time, URGENCY[level]["text"])
         self.mark.set_site(timer.entry.get("site", ""))
         self.name.setText(timer.entry["name"])
-        self.ends.setText(datetime.fromtimestamp(timer.end_time).strftime("%H:%M"))
+        if self._clock != CLOCK_24H:  # fit the clock Settings picked
+            self._clock = CLOCK_24H
+            self.ends.setFixedWidth(widest_clock_text(self.ends.font()))
+        self.ends.setText(stamp_text(timer.end_time))
         self.time.setText(format_hms(timer.remaining))
 
     def paintEvent(self, event):
@@ -2729,6 +3171,12 @@ class PopOut(QWidget):
         self.heading = make_label(heading, 12, QFont.Medium, MUTED)
         top.addWidget(self.heading)
         top.addStretch()
+        # The slug logo: bring the main window back, wherever it went
+        btn_main = pill_button(height=32, tooltip="Show main window")
+        btn_main.setIcon(QIcon(str(CODE_DIR / "Slug.png")))
+        btn_main.setIconSize(QSize(20, 20))
+        btn_main.clicked.connect(main_window.show_main_window)
+        top.addWidget(btn_main)
         self.btn_pin = pill_button(height=32, tooltip="Keep on top")
         self.btn_pin.setCheckable(True)
         self.btn_pin.setIcon(make_icon("pin", TEXT, 14, 2.2, checked_color=BG))
@@ -2837,7 +3285,7 @@ class RunningPopOut(PopOut):
                 set_color(self.hero_ends, colors["card_sub"])
             self.hero_mark.set_site(first.entry.get("site", ""))
             self.hero_name.setText(first.entry["name"])
-            self.hero_ends.setText(f"Ends {datetime.fromtimestamp(first.end_time):%H:%M}")
+            self.hero_ends.setText(f"Ends {stamp_text(first.end_time)}")
             self.hero_time.setText(format_short(first.remaining))
 
         rest = active[1:1 + self.area.height() // PopOutRow.HEIGHT]
@@ -2879,6 +3327,160 @@ class UpcomingPopOut(PopOut):
         """Redraw for the time now (the main window calls this every second)."""
         self.heading.setText(upcoming_title(self.timeline.later(time.time())))
         self.timeline.refresh()
+
+
+# ─── finished-timer alarms ───
+def _write_chime(path):
+    """
+    Write Slugware's alarm chime, a bright two-note "ding-dong" and a pause,
+    as a WAV that loops cleanly (about every two seconds). It's made here
+    rather than shipped, so there's no sound file to bundle or license.
+    """
+    rate, length = 22050, 1.9
+    notes = ((0.0, 1318.5), (0.30, 1046.5))      # E6, then C6
+    partials = ((1.0, 1.0), (2.0, 0.28), (3.0, 0.08), (4.16, 0.05))
+    samples = [0.0] * int(rate * length)
+    for start, freq in notes:
+        first = int(start * rate)
+        for i in range(int(1.25 * rate)):
+            t = i / rate
+            envelope = min(1.0, t / 0.004) * math.exp(-t * 4.2)
+            samples[first + i] += envelope * sum(
+                amp * math.sin(2 * math.pi * freq * mult * t) for mult, amp in partials)
+    peak = max(abs(s) for s in samples) or 1.0
+    frames = array("h", (int(s / peak * 0.8 * 32767) for s in samples))
+    if sys.byteorder == "big":
+        frames.byteswap()
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(frames.tobytes())
+
+
+class Ringer(QObject):
+    """Rings the alarm chime over and over, from start() until stop()."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._ringing = False
+        self._folder = None   # the QTemporaryDir holding the chime, once made
+        self._beeper = None   # off Windows: a timer that beeps instead
+
+    def start(self):
+        if self._ringing:
+            return
+        self._ringing = True
+        if winsound is not None:
+            try:
+                if self._folder is None:
+                    self._folder = QTemporaryDir()
+                    _write_chime(Path(self._folder.path()) / "chime.wav")
+                winsound.PlaySound(str(Path(self._folder.path()) / "chime.wav"),
+                                   winsound.SND_FILENAME | winsound.SND_ASYNC
+                                   | winsound.SND_LOOP | winsound.SND_NODEFAULT)
+                return
+            except (OSError, RuntimeError):
+                pass  # no sound device or no temp folder: beep instead
+        if self._beeper is None:
+            self._beeper = QTimer(self)
+            self._beeper.timeout.connect(QApplication.beep)
+        QApplication.beep()
+        self._beeper.start(1500)
+
+    def stop(self):
+        if not self._ringing:
+            return
+        self._ringing = False
+        if self._beeper is not None:
+            self._beeper.stop()
+        if winsound is not None:
+            try:
+                winsound.PlaySound(None, 0)
+            except RuntimeError:
+                pass
+
+
+class AlarmPopup(QWidget):
+    """
+    "Time's up" for one finished timer: a small window that stays on top of
+    everything until OK, or Snooze (which runs the timer again for Settings'
+    snooze minutes). closed(popup, snoozed) says which.
+    """
+    closed = pyqtSignal(object, bool)
+    WIDTH = 380
+    STACK = 32   # how far each extra popup sits below and right of the one before
+
+    def __init__(self, main_win, entry, ended_at):
+        super().__init__(None, Qt.Window | Qt.WindowStaysOnTopHint | Qt.WindowTitleHint
+                         | Qt.WindowCloseButtonHint)
+        self.main_win = main_win
+        self.entry = entry
+        self.slot = 0
+        self._done = False
+        self.setWindowTitle("Time's up")
+        self.setObjectName("Alarm")
+        self.setAttribute(Qt.WA_StyledBackground)
+        red = URGENCY["red"]
+        self.setStyleSheet(f"QWidget#Alarm {{ background: {red['card']}; }}")
+        self.setFixedWidth(self.WIDTH)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(22, 18, 22, 20)
+        v.setSpacing(6)
+        v.addWidget(make_label("Time's up", 12, QFont.Medium, red["text"]))
+        name_row = QHBoxLayout()
+        name_row.setSpacing(10)
+        mark = SiteMark(9)
+        mark.set_site(entry.get("site", ""))
+        name_row.addWidget(mark)
+        name_row.addWidget(ElidedLabel(entry["name"], 22, QFont.DemiBold), 1)
+        v.addLayout(name_row)
+        v.addWidget(make_label(f"Ended at {stamp_text(ended_at)}", 13, color=red["card_sub"]))
+        v.addSpacing(12)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        buttons.addStretch()
+        minutes = self.snooze_minutes = main_win.snooze_minutes
+        self.btn_snooze = pill_button(f"+{minutes} min", height=40,
+                                      tooltip=f"Snooze: ring again in {format_minutes(minutes)}")
+        self.btn_ok = pill_button("OK", height=40, primary=True, tooltip="Stop the alarm")
+        self.btn_ok.setMinimumWidth(96)
+        self.btn_snooze.clicked.connect(lambda: self._finish(True))
+        self.btn_ok.clicked.connect(lambda: self._finish(False))
+        buttons.addWidget(self.btn_snooze)
+        buttons.addWidget(self.btn_ok)
+        v.addLayout(buttons)
+        self.adjustSize()
+
+    def place(self, slot):
+        """Centre it on the main window's screen, moved down and right for each slot."""
+        self.slot = slot
+        screen = (QApplication.screenAt(self.main_win.geometry().center())
+                  or QApplication.primaryScreen()).availableGeometry()
+        size = self.sizeHint()
+        step = (slot % 8) * self.STACK
+        self.move(screen.center().x() - size.width() // 2 + step,
+                  screen.center().y() - size.height() // 2 - 60 + step)
+
+    def _finish(self, snooze):
+        if self._done:
+            return
+        self._done = True
+        self.hide()
+        self.closed.emit(self, snooze)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
+            self._finish(False)
+        else:
+            super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        # The title bar's ✕ counts as OK
+        self._finish(False)
+        super().closeEvent(event)
 
 
 class ManageFiltersDialog(QDialog):
@@ -3058,24 +3660,26 @@ class ManageSiteIconsDialog(QDialog):
         btn_add.clicked.connect(self._add_icon)
         layout.addWidget(btn_add, alignment=Qt.AlignLeft)
 
-        # Scrollable list of icons
+        # Scrollable list of icons, each with its name (double-click to rename)
         self.list_widget = QListWidget()
-        for ic in self.site_icons:
-            self.list_widget.addItem(QListWidgetItem(ic))
+        self._fill_list()
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self._rename_icon())
         layout.addWidget(self.list_widget)
 
-        # up / down / remove controls
+        # rename / up / down / remove controls
         row = QWidget()
         hl = QHBoxLayout(row)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(6)
+        self.btn_rename = pill_button(icon="edit", height=32, tooltip="Rename this site")
         self.btn_up     = pill_button(icon="up", height=32, tooltip="Move this icon up")
         self.btn_down   = pill_button(icon="down", height=32, tooltip="Move this icon down")
         self.btn_remove = pill_button(icon="x", height=32, tooltip="Remove this icon", stroke=2.2)
+        self.btn_rename.clicked.connect(self._rename_icon)
         self.btn_up.clicked.connect(self._move_up)
         self.btn_down.clicked.connect(self._move_down)
         self.btn_remove.clicked.connect(self._remove_icon)
-        for w in (self.btn_up, self.btn_down, self.btn_remove):
+        for w in (self.btn_rename, self.btn_up, self.btn_down, self.btn_remove):
             hl.addWidget(w)
         hl.addStretch()
         layout.addWidget(row)
@@ -3097,9 +3701,45 @@ class ManageSiteIconsDialog(QDialog):
         self._update_buttons(self.list_widget.currentRow())
 
         # Clamp width so it stays narrow
-        self.setFixedWidth(175)
+        self.setFixedWidth(240)
         self.adjustSize()
         self.setFixedHeight(self.sizeHint().height())
+
+    @staticmethod
+    def _make_item(icon):
+        """A list row: the site's dot and name, or for other icons the icon (and its name)."""
+        if site_dot_color(icon):
+            return QListWidgetItem(sites_icon([icon], height=14)[0], site_list_text(icon))
+        return QListWidgetItem(site_list_text(icon))
+
+    def _fill_list(self):
+        self.list_widget.clear()
+        for ic in self.site_icons:
+            self.list_widget.addItem(self._make_item(ic))
+
+    def _rename_icon(self):
+        """Name the selected site, as the site dropdown lists it. A blank name goes back to the default."""
+        idx = self.list_widget.currentRow()
+        if idx < 0:
+            return
+        icon = self.site_icons[idx]
+        default = site_default_name(icon)
+        name, ok = QInputDialog.getText(
+            self, "Rename Site",
+            f"Name for this site (leave blank for “{default}”):",
+            QLineEdit.Normal, site_label(icon))
+        if not ok:
+            return
+        name = name.strip()
+        if name and name != default:
+            SITE_CUSTOM_NAMES[icon] = name
+        else:
+            SITE_CUSTOM_NAMES.pop(icon, None)
+        self.list_widget.takeItem(idx)
+        self.list_widget.insertItem(idx, self._make_item(icon))
+        self.list_widget.setCurrentRow(idx)
+        if self.on_done:
+            self.on_done()
 
     def _add_icon(self):
         # Only suggest icons not already in the list, so the default pick is addable
@@ -3116,7 +3756,7 @@ class ManageSiteIconsDialog(QDialog):
             return
 
         self.site_icons.append(icon)
-        self.list_widget.addItem(QListWidgetItem(icon))
+        self.list_widget.addItem(self._make_item(icon))
         self._update_buttons(self.list_widget.currentRow())
         if self.on_done:
             self.on_done()
@@ -3180,10 +3820,8 @@ class ManageSiteIconsDialog(QDialog):
         if reply == QMessageBox.Yes:
             # restore the global default list
             self.site_icons[:] = DEFAULT_ICONS.copy()
-            # refresh the QListWidget
-            self.list_widget.clear()
-            for ic in self.site_icons:
-                self.list_widget.addItem(QListWidgetItem(ic))
+            # refresh the QListWidget (names given to sites are kept)
+            self._fill_list()
             self._update_buttons(self.list_widget.currentRow())
             if self.on_done:
                 self.on_done()
@@ -3193,6 +3831,7 @@ class ManageSiteIconsDialog(QDialog):
         self.btn_up.setEnabled(idx > 0)
         self.btn_down.setEnabled(0 <= idx < count-1)
         self.btn_remove.setEnabled(idx >= 0)
+        self.btn_rename.setEnabled(idx >= 0)
 
 class AddIconDialog(QDialog):
     def __init__(self, parent, suggestions):
